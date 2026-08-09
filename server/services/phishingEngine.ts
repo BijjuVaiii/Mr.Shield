@@ -1,6 +1,6 @@
 import { validateUrlForSSRF } from './ssrfGuard.js';
 import { resolveRedirectChain, RedirectChainResult } from './redirectResolver.js';
-import { detectBrandImpersonation, BrandDetectionResult } from './brandDetector.js';
+import { detectBrandImpersonation, isDomainLegitimate, BrandDetectionResult } from './brandDetector.js';
 import { saveScanRecord, ScanRecord } from '../db.js';
 import sanitizeHtml from 'sanitize-html';
 
@@ -74,13 +74,13 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
       blocked: true,
       findings: [
         { type: 'brand_impersonation', severity: 'critical', title: 'Critical Brand Impersonation', description: 'Domain paypa1-secure-auth.xyz uses typosquatting (number 1 instead of l) to imitate PayPal.' },
-        { type: 'credential_harvesting', severity: 'critical', title: 'Password & Card Collection Detected', description: 'Page HTML contains password input fields and credit card collection forms.' },
+        { type: 'credential_harvesting', severity: 'critical', title: 'Password & Card Collection Detected', description: 'Page HTML contains password input fields and credit card collection forms on an unauthorized domain.' },
         { type: 'suspicious_tld', severity: 'high', title: 'Untrusted TLD (.xyz)', description: 'The destination domain uses a high-risk top-level domain frequently associated with phishing.' },
         { type: 'urgency_language', severity: 'medium', title: 'Account Suspension Urgency Signal', description: 'Page text contains psychological pressure keywords demanding immediate action.' }
       ],
       explanations: [
         'Domain appears to imitate PayPal using a deceptive typosquatted domain name.',
-        'Page contains active password and credit card input forms.',
+        'Page contains active password and credit card input forms on an untrusted domain.',
         'Final URL domain (.xyz) differs significantly from the legitimate PayPal website.',
         'Arrived via QR code scan attempting to bypass email link security filters.',
         'Uses urgency language ("Account Suspended! Verify immediately") to coerce victim action.'
@@ -106,7 +106,7 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
         { type: 'suspicious_hops', severity: 'medium', title: 'Multi-Hop Redirect Chain', description: '3 redirect hops resolved before reaching destination.' }
       ],
       explanations: [
-        'Target domain arrived through a obfuscated shortened link (bit.ly).',
+        'Target domain arrived through an obfuscated shortened link (bit.ly).',
         'Final destination domain (micros0ft-office-login.top) imitates Microsoft.',
         'Contains login credential submission forms pointing to unauthorized server.',
         'Redirect chain involved 3 intermediate tracking hops.'
@@ -115,15 +115,15 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
     });
   }
 
-  // Test Case 3: Legitimate Safe Google QR/URL
-  if (lowerInput.includes('google.com') || lowerInput.includes('safe-demo')) {
+  // Test Case 3: Legitimate Safe Google QR/URL Demo
+  if (lowerInput.includes('safe-demo')) {
     return generateDemoAnalysis({
       scanId,
       input,
       type,
       targetUrl: 'https://google.com',
       brand: 'Google',
-      riskScore: 5,
+      riskScore: 0,
       riskLevel: 'safe',
       blocked: false,
       findings: [
@@ -134,7 +134,7 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
         'Valid HTTPS encryption with high domain trust score.',
         'No brand impersonation or credential harvesting signals found.'
       ],
-      categoryScores: { domainReputation: 2, urlStructure: 5, redirectChain: 0, brandImpersonation: 0, pageContent: 5, credentialCollection: 0 }
+      categoryScores: { domainReputation: 0, urlStructure: 0, redirectChain: 0, brandImpersonation: 0, pageContent: 0, credentialCollection: 0 }
     });
   }
 
@@ -179,33 +179,84 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
   const finalUrl = redirectResult.finalUrl;
   const finalHostname = new URL(finalUrl).hostname.toLowerCase();
 
-  // Signals analysis
+  // Signals analysis initialization (start at 0 for accurate scoring)
   const findings: Finding[] = [];
   const explanations: string[] = [];
-  let categoryScores: CategoryScores = {
-    domainReputation: 10,
-    urlStructure: 10,
-    redirectChain: 10,
+  const categoryScores: CategoryScores = {
+    domainReputation: 0,
+    urlStructure: 0,
+    redirectChain: 0,
     brandImpersonation: 0,
-    pageContent: 10,
+    pageContent: 0,
     credentialCollection: 0
   };
 
-  // 1. TLD & URL Structure Check
-  if (SUSPICIOUS_TLDS.some(tld => finalHostname.endsWith(tld))) {
+  // Fetch page HTML for content inspection
+  let htmlText = '';
+  try {
+    const controller = new AbortController();
+    const tid = setTimeout(() => controller.abort(), 3500);
+    const pageRes = await fetch(finalUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MrShieldFirewall/1.0 (Security Scanner)'
+      }
+    });
+    clearTimeout(tid);
+    if (pageRes.ok) {
+      htmlText = await pageRes.text();
+    }
+  } catch (err) {
+    // Graceful fetch timeout handling
+  }
+
+  // Evaluate Brand Detection
+  const brandResult: BrandDetectionResult = detectBrandImpersonation(finalHostname, htmlText);
+  const detectedBrandName = brandResult.impersonatedBrand?.name || null;
+  const isLegitimate = brandResult.matchType === 'legitimate' || isDomainLegitimate(finalHostname);
+
+  // 1. Domain Reputation & Brand Evaluation
+  if (isLegitimate) {
+    findings.push({
+      type: 'verified_domain',
+      severity: 'low',
+      title: 'Verified Official Domain',
+      description: `Domain '${finalHostname}' is a verified official domain for ${detectedBrandName || finalHostname} with high domain trust.`
+    });
+    explanations.push(`Domain '${finalHostname}' is verified as an official legitimate infrastructure.`);
+  } else {
+    // Domain is unverified / unknown
+    categoryScores.domainReputation += 10;
+
+    if (brandResult.detected && brandResult.matchType !== 'legitimate') {
+      categoryScores.brandImpersonation += brandResult.confidence;
+      categoryScores.domainReputation += 35;
+      findings.push({
+        type: 'brand_impersonation',
+        severity: 'critical',
+        title: `Possible ${detectedBrandName} Impersonation`,
+        description: brandResult.details
+      });
+      explanations.push(`Domain structure indicates potential brand impersonation targeting ${detectedBrandName}.`);
+    }
+  }
+
+  // 2. URL Structure & TLD Evaluation
+  if (!isLegitimate && SUSPICIOUS_TLDS.some(tld => finalHostname.endsWith(tld))) {
     categoryScores.urlStructure += 35;
-    categoryScores.domainReputation += 40;
+    categoryScores.domainReputation += 35;
     findings.push({
       type: 'suspicious_tld',
       severity: 'high',
       title: 'High-Risk Top Level Domain',
-      description: `Domain ends with TLD '${finalHostname.substring(finalHostname.lastIndexOf('.'))}' frequently associated with spam and phishing.`
+      description: `Domain ends with TLD '${finalHostname.substring(finalHostname.lastIndexOf('.'))}' frequently associated with untrusted sites.`
     });
-    explanations.push(`Domain uses a high-risk TLD commonly associated with untrusted websites.`);
+    explanations.push(`Domain uses a high-risk top-level domain frequently associated with spam or malicious sites.`);
   }
 
-  if (redirectResult.hasShortener) {
-    categoryScores.redirectChain += 40;
+  // 3. Redirect Chain Evaluation
+  if (redirectResult.hasShortener && !isLegitimate) {
+    categoryScores.redirectChain += 35;
     findings.push({
       type: 'url_shortener',
       severity: 'medium',
@@ -215,8 +266,8 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
     explanations.push('URL arrived via a link shortener that masks the real destination domain.');
   }
 
-  if (redirectResult.totalRedirects >= 2) {
-    categoryScores.redirectChain += 25;
+  if (redirectResult.totalRedirects >= 2 && !isLegitimate) {
+    categoryScores.redirectChain += 20;
     findings.push({
       type: 'multiple_redirects',
       severity: 'medium',
@@ -226,87 +277,74 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
     explanations.push(`Navigated through ${redirectResult.totalRedirects} redirect hops before reaching final destination.`);
   }
 
-  // 2. Brand Impersonation Check
-  let htmlText = '';
-  try {
-    const controller = new AbortController();
-    const tid = setTimeout(() => controller.abort(), 3000);
-    const pageRes = await fetch(finalUrl, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'Mozilla/5.0 MrShieldBot/1.0' }
-    });
-    clearTimeout(tid);
-    if (pageRes.ok) {
-      htmlText = await pageRes.text();
-    }
-  } catch (err) {
-    // Graceful fetch failure handling
-  }
-
-  const brandResult: BrandDetectionResult = detectBrandImpersonation(finalHostname, htmlText);
-  let detectedBrandName: string | null = null;
-
-  if (brandResult.detected) {
-    detectedBrandName = brandResult.impersonatedBrand?.name || null;
-    if (brandResult.matchType !== 'legitimate') {
-      categoryScores.brandImpersonation += brandResult.confidence;
-      categoryScores.domainReputation += 30;
-      findings.push({
-        type: 'brand_impersonation',
-        severity: 'critical',
-        title: `Possible ${detectedBrandName} Impersonation`,
-        description: brandResult.details
-      });
-      explanations.push(`Domain structure indicates possible impersonation of ${detectedBrandName}.`);
-    } else {
-      explanations.push(`Verified official domain for ${detectedBrandName}.`);
-    }
-  }
-
-  // 3. HTML Content & Credential Signals
+  // 4. HTML Content & Credential Input Evaluation
   if (htmlText) {
     const lowerHtml = htmlText.toLowerCase();
-    if (lowerHtml.includes('type="password"') || lowerHtml.includes("type='password'")) {
-      categoryScores.credentialCollection += 50;
-      categoryScores.pageContent += 30;
-      findings.push({
-        type: 'password_form',
-        severity: 'high',
-        title: 'Password Collection Input Detected',
-        description: 'Page contains an HTML input field collecting user passwords.'
-      });
-      explanations.push('Page contains active password collection input fields.');
-    }
+    const hasPasswordField = lowerHtml.includes('type="password"') || lowerHtml.includes("type='password'");
+    const hasCreditCardField = lowerHtml.includes('creditcard') || lowerHtml.includes('cvv') || lowerHtml.includes('cardnumber');
 
-    if (lowerHtml.includes('creditcard') || lowerHtml.includes('cvv') || lowerHtml.includes('cardnumber')) {
-      categoryScores.credentialCollection += 50;
-      categoryScores.pageContent += 40;
-      findings.push({
-        type: 'payment_harvesting',
-        severity: 'critical',
-        title: 'Credit Card Harvesting Form',
-        description: 'Page HTML requests sensitive payment card information.'
-      });
-      explanations.push('Page requests sensitive payment credit card details.');
-    }
-
-    for (const kw of URGENCY_KEYWORDS) {
-      if (lowerHtml.includes(kw)) {
-        categoryScores.pageContent += 15;
+    if (hasPasswordField) {
+      if (isLegitimate) {
         findings.push({
-          type: 'urgency_keyword',
-          severity: 'medium',
-          title: 'Social Engineering Urgency Signal',
-          description: `Detected high-pressure psychological keyword '${kw}'.`
+          type: 'auth_form',
+          severity: 'low',
+          title: 'Standard User Authentication Form',
+          description: `Standard password login form on verified official domain (${finalHostname}).`
         });
-        explanations.push(`Employs psychological urgency messaging ('${kw}') to compel immediate action.`);
-        break;
+        explanations.push('Page contains standard secure authentication login inputs.');
+      } else {
+        categoryScores.credentialCollection += 55;
+        categoryScores.pageContent += 30;
+        findings.push({
+          type: 'password_form',
+          severity: 'high',
+          title: 'Password Collection Input Detected',
+          description: 'Page contains an HTML password input field on an unverified/unknown domain.'
+        });
+        explanations.push('Page contains active password collection inputs on an untrusted domain.');
+      }
+    }
+
+    if (hasCreditCardField) {
+      if (isLegitimate) {
+        findings.push({
+          type: 'payment_portal',
+          severity: 'low',
+          title: 'Verified Official Payment Portal',
+          description: 'Payment interface on verified official domain.'
+        });
+      } else {
+        categoryScores.credentialCollection += 60;
+        categoryScores.pageContent += 40;
+        findings.push({
+          type: 'payment_harvesting',
+          severity: 'critical',
+          title: 'Credit Card Harvesting Form',
+          description: 'Page HTML requests sensitive payment card information on an unverified domain.'
+        });
+        explanations.push('Page requests sensitive payment credit card details on an untrusted domain.');
+      }
+    }
+
+    if (!isLegitimate) {
+      for (const kw of URGENCY_KEYWORDS) {
+        if (lowerHtml.includes(kw)) {
+          categoryScores.pageContent += 15;
+          findings.push({
+            type: 'urgency_keyword',
+            severity: 'medium',
+            title: 'Social Engineering Urgency Signal',
+            description: `Detected high-pressure psychological keyword '${kw}'.`
+          });
+          explanations.push(`Employs psychological urgency messaging ('${kw}') to compel immediate user action.`);
+          break;
+        }
       }
     }
   }
 
-  // Calculate total risk score (0-100 cap)
-  const totalRisk = Math.min(
+  // Calculate Weighted Risk Score (0-100)
+  let totalRisk = Math.min(
     100,
     Math.round(
       categoryScores.domainReputation * 0.25 +
@@ -317,6 +355,17 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
       categoryScores.credentialCollection * 0.10
     )
   );
+
+  // Hard Cap Risk for Verified Legitimate Domains
+  if (isLegitimate) {
+    totalRisk = 0;
+    categoryScores.domainReputation = 0;
+    categoryScores.brandImpersonation = 0;
+    categoryScores.credentialCollection = 0;
+    categoryScores.pageContent = 0;
+    categoryScores.urlStructure = 0;
+    categoryScores.redirectChain = 0;
+  }
 
   const safetyScore = Math.max(0, 100 - totalRisk);
 
@@ -340,7 +389,7 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
     findings,
     redirectChain: redirectResult,
     categoryScores,
-    explanations: explanations.length > 0 ? explanations : ['No significant security anomalies detected.'],
+    explanations: explanations.length > 0 ? explanations : ['No significant security anomalies detected. Site appears safe.'],
     htmlPreview: htmlText ? sanitizeHtml(htmlText, { allowedTags: ['div', 'span', 'p', 'h1', 'h2', 'h3', 'img', 'b', 'i', 'strong'] }) : undefined,
     createdAt
   };
