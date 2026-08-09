@@ -1,6 +1,13 @@
 import { validateUrlForSSRF } from './ssrfGuard.js';
 import { resolveRedirectChain, RedirectChainResult } from './redirectResolver.js';
 import { detectBrandImpersonation, isDomainLegitimate, BrandDetectionResult } from './brandDetector.js';
+import {
+  isIpLoggerDomain,
+  isExecutableUrl,
+  isPunycodeHomograph,
+  isKeywordStackingDomain,
+  containsFingerprintingScript
+} from './threatIntelligence.js';
 import { saveScanRecord, ScanRecord } from '../db.js';
 import sanitizeHtml from 'sanitize-html';
 
@@ -177,9 +184,10 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
   // Resolve redirect chain
   const redirectResult = await resolveRedirectChain(ssrfCheck.normalizedUrl || targetUrl);
   const finalUrl = redirectResult.finalUrl;
+  const initialHostname = new URL(ssrfCheck.normalizedUrl || targetUrl).hostname.toLowerCase();
   const finalHostname = new URL(finalUrl).hostname.toLowerCase();
 
-  // Signals analysis initialization (start at 0 for accurate scoring)
+  // Signals analysis initialization
   const findings: Finding[] = [];
   const explanations: string[] = [];
   const categoryScores: CategoryScores = {
@@ -190,6 +198,66 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
     pageContent: 0,
     credentialCollection: 0
   };
+
+  let isCriticalThreatOverride = false;
+
+  // 1. IP Logger / Telemetry Harvester Intelligence Check
+  const isIpLogger = isIpLoggerDomain(initialHostname) || isIpLoggerDomain(finalHostname);
+  if (isIpLogger) {
+    isCriticalThreatOverride = true;
+    categoryScores.domainReputation = 95;
+    categoryScores.urlStructure = 85;
+    findings.push({
+      type: 'ip_logger_detected',
+      severity: 'critical',
+      title: 'Stealth IP Logger & Location Tracker Detected',
+      description: `Domain '${finalHostname}' is a known IP logging / tracking link service designed to silently capture visitor IP addresses, physical location, and device fingerprints.`
+    });
+    explanations.push('Target destination uses a stealth IP logger service (e.g. IPLogger / Grabify) designed to silently record your IP address, physical location, and browser telemetry.');
+  }
+
+  // 2. Executable Payload Link Check
+  const isExecutable = isExecutableUrl(targetUrl) || isExecutableUrl(finalUrl);
+  if (isExecutable) {
+    isCriticalThreatOverride = true;
+    categoryScores.urlStructure = 95;
+    categoryScores.domainReputation = 85;
+    findings.push({
+      type: 'executable_payload',
+      severity: 'critical',
+      title: 'Direct Executable Payload Download Link',
+      description: 'URL points directly to an executable binary file download which may contain malware, trojans, or ransomware.'
+    });
+    explanations.push('Target URL triggers a direct download of an executable file binary.');
+  }
+
+  // 3. Punycode Homograph Attack Check
+  const isHomograph = isPunycodeHomograph(initialHostname) || isPunycodeHomograph(finalHostname);
+  if (isHomograph) {
+    isCriticalThreatOverride = true;
+    categoryScores.brandImpersonation = 90;
+    categoryScores.domainReputation = 85;
+    findings.push({
+      type: 'homograph_attack',
+      severity: 'critical',
+      title: 'Unicode Homograph Domain Spoofing',
+      description: 'Domain uses Internationalized Domain Name (Punycode xn--) characters to visually imitate legitimate brand names.'
+    });
+    explanations.push('Domain employs Punycode homograph encoding to deceive users with visual lookalike characters.');
+  }
+
+  // 4. Keyword Stacking Check
+  if (isKeywordStackingDomain(finalHostname)) {
+    categoryScores.domainReputation += 45;
+    categoryScores.urlStructure += 35;
+    findings.push({
+      type: 'keyword_stacking',
+      severity: 'high',
+      title: 'Suspicious Domain Keyword Stacking',
+      description: `Domain prefix '${finalHostname.split('.')[0]}' stacks multiple security buzzwords in attempt to fool users.`
+    });
+    explanations.push('Domain name combines multiple security keywords (e.g. login-verify-secure) on an unverified domain.');
+  }
 
   // Fetch page HTML for content inspection
   let htmlText = '';
@@ -213,9 +281,9 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
   // Evaluate Brand Detection
   const brandResult: BrandDetectionResult = detectBrandImpersonation(finalHostname, htmlText);
   const detectedBrandName = brandResult.impersonatedBrand?.name || null;
-  const isLegitimate = brandResult.matchType === 'legitimate' || isDomainLegitimate(finalHostname);
+  const isLegitimate = !isIpLogger && !isExecutable && (brandResult.matchType === 'legitimate' || isDomainLegitimate(finalHostname));
 
-  // 1. Domain Reputation & Brand Evaluation
+  // 5. Domain Reputation & Brand Evaluation
   if (isLegitimate) {
     findings.push({
       type: 'verified_domain',
@@ -224,8 +292,7 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
       description: `Domain '${finalHostname}' is a verified official domain for ${detectedBrandName || finalHostname} with high domain trust.`
     });
     explanations.push(`Domain '${finalHostname}' is verified as an official legitimate infrastructure.`);
-  } else {
-    // Domain is unverified / unknown
+  } else if (!isIpLogger) {
     categoryScores.domainReputation += 10;
 
     if (brandResult.detected && brandResult.matchType !== 'legitimate') {
@@ -241,7 +308,7 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
     }
   }
 
-  // 2. URL Structure & TLD Evaluation
+  // 6. URL Structure & TLD Evaluation
   if (!isLegitimate && SUSPICIOUS_TLDS.some(tld => finalHostname.endsWith(tld))) {
     categoryScores.urlStructure += 35;
     categoryScores.domainReputation += 35;
@@ -254,7 +321,7 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
     explanations.push(`Domain uses a high-risk top-level domain frequently associated with spam or malicious sites.`);
   }
 
-  // 3. Redirect Chain Evaluation
+  // 7. Redirect Chain Evaluation
   if (redirectResult.hasShortener && !isLegitimate) {
     categoryScores.redirectChain += 35;
     findings.push({
@@ -277,11 +344,22 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
     explanations.push(`Navigated through ${redirectResult.totalRedirects} redirect hops before reaching final destination.`);
   }
 
-  // 4. HTML Content & Credential Input Evaluation
+  // 8. HTML Content & Fingerprinting Signals
   if (htmlText) {
     const lowerHtml = htmlText.toLowerCase();
     const hasPasswordField = lowerHtml.includes('type="password"') || lowerHtml.includes("type='password'");
     const hasCreditCardField = lowerHtml.includes('creditcard') || lowerHtml.includes('cvv') || lowerHtml.includes('cardnumber');
+
+    if (containsFingerprintingScript(htmlText) && !isLegitimate) {
+      categoryScores.pageContent += 40;
+      findings.push({
+        type: 'browser_fingerprinting',
+        severity: 'high',
+        title: 'Stealth Device Fingerprinting Code',
+        description: 'Page HTML contains client-side scripts harvesting WebRTC IP addresses or canvas rendering fingerprints.'
+      });
+      explanations.push('Page code contains stealth tracking routines to fingerprint your browser and network details.');
+    }
 
     if (hasPasswordField) {
       if (isLegitimate) {
@@ -347,14 +425,19 @@ export async function analyzeTarget(input: string, type: 'qr' | 'url' | 'text' =
   let totalRisk = Math.min(
     100,
     Math.round(
-      categoryScores.domainReputation * 0.25 +
-      categoryScores.urlStructure * 0.15 +
+      categoryScores.domainReputation * 0.30 +
+      categoryScores.urlStructure * 0.20 +
       categoryScores.redirectChain * 0.15 +
-      categoryScores.brandImpersonation * 0.25 +
+      categoryScores.brandImpersonation * 0.20 +
       categoryScores.pageContent * 0.10 +
-      categoryScores.credentialCollection * 0.10
+      categoryScores.credentialCollection * 0.05
     )
   );
+
+  // Critical Threat Override for IP Loggers, Executables, and Punycode Homographs
+  if (isCriticalThreatOverride) {
+    totalRisk = Math.max(95, totalRisk);
+  }
 
   // Hard Cap Risk for Verified Legitimate Domains
   if (isLegitimate) {
