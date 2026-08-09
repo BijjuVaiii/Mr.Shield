@@ -322,6 +322,23 @@
       "explanations": "[\"Target address was blocked by Mr. Shield SSRF Firewall: Malformed URL format\",\"Access to local subnets, loopback interfaces, and cloud metadata endpoints is strictly prohibited for security.\"]",
       "htmlPreview": null,
       "createdAt": "2026-08-09T06:40:50.606Z"
+    },
+    "scan_1786257938512_zqrod": {
+      "id": "scan_1786257938512_zqrod",
+      "target": "https://esew4-verify-update.xyz/login",
+      "originalInput": "for suspicious text:\nDear Customer, your eSewa/Bank account has been temporarily blocked due to pending KYC verification. To avoid permanent suspension, update your details immediately via: https://esew4-verify-update.xyz/login or https://esew4-verify-update.xyz/login or call our support.",
+      "inputType": "text",
+      "riskScore": 22,
+      "safetyScore": 78,
+      "riskLevel": "suspicious",
+      "blocked": false,
+      "detectedBrand": null,
+      "findings": "[{\"type\":\"suspicious_tld\",\"severity\":\"high\",\"title\":\"High-Risk Top Level Domain\",\"description\":\"Domain ends with TLD '.xyz' frequently associated with spam and phishing.\"}]",
+      "redirectChain": "{\"initialUrl\":\"https://esew4-verify-update.xyz/login\",\"finalUrl\":\"https://esew4-verify-update.xyz/login\",\"hops\":[{\"step\":1,\"url\":\"https://esew4-verify-update.xyz/login\",\"domain\":\"esew4-verify-update.xyz\",\"isShortener\":false,\"latencyMs\":15,\"notes\":\"Fetch error / domain unreachable\"}],\"totalRedirects\":0,\"hasShortener\":false,\"hasSuspiciousHop\":false}",
+      "categoryScores": "{\"domainReputation\":50,\"urlStructure\":45,\"redirectChain\":10,\"brandImpersonation\":0,\"pageContent\":10,\"credentialCollection\":0}",
+      "explanations": "[\"Domain uses a high-risk TLD commonly associated with untrusted websites.\"]",
+      "htmlPreview": null,
+      "createdAt": "2026-08-09T06:45:38.512Z"
     }
   },
   "incidents": {
